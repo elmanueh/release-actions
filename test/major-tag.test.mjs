@@ -119,3 +119,21 @@ test('prerelease tags do not prevent publishing the latest stable major alias', 
 
   assert.equal(repo.remoteRef('refs/tags/v1'), revision)
 })
+
+test('numeric version ordering prevents an older minor from moving the alias backwards', (t) => {
+  const repo = repository(t)
+  repo.release('v1.9.9')
+  const revision = repo.release('v1.10.0')
+  assert.equal(updateMajorTag('v1.10.0', repo.git), true)
+  assert.equal(updateMajorTag('v1.9.9', repo.git), false)
+  assert.equal(repo.remoteRef('refs/tags/v1'), revision)
+})
+
+test('invalid release tags never trigger a Git command', () => {
+  for (const tag of [undefined, '', 'v1', 'v1.0.0-beta.1', 'v01.0.0', 'api/v1.0.0']) {
+    assert.throws(
+      () => updateMajorTag(tag, () => assert.fail('Unexpected Git command')),
+      /Expected a stable release tag/
+    )
+  }
+})
