@@ -1,0 +1,79 @@
+name: Version
+description: Create a stable GitHub release using isolated Semantic Release.
+
+inputs:
+  component:
+    description: Optional component name.
+    default: ''
+
+  directory:
+    description: Repository-relative release directory.
+    default: .
+
+  docker:
+    description: Validate Docker paths before release.
+    default: 'true'
+
+  context:
+    description: Docker build context.
+    default: ''
+
+  dockerfile:
+    description: Repository-relative Dockerfile path.
+    default: ''
+
+outputs:
+  tag:
+    description: Exact Git tag.
+    value: ${{ steps.version.outputs.tag }}
+
+  context:
+    description: Validated build context.
+    value: ${{ steps.version.outputs.context }}
+
+  dockerfile:
+    description: Dockerfile relative to the validated build context.
+    value: ${{ steps.version.outputs.dockerfile }}
+
+runs:
+  using: composite
+
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        package-manager-cache: false
+
+    - name: Locate release tools
+      id: location
+      shell: bash
+      env:
+        ACTION_DIRECTORY: ${{ github.action_path }}
+      run: |
+        root=$(realpath "$ACTION_DIRECTORY/../..")
+        echo "package=$(realpath --relative-to="$GITHUB_WORKSPACE" "$root/package.json")" >> "$GITHUB_OUTPUT"
+
+    - name: Set up pnpm
+      uses: pnpm/action-setup@v6
+      with:
+        package_json_file: ${{ steps.location.outputs.package }}
+
+    - name: Install release dependencies
+      shell: bash
+      env:
+        ACTION_DIRECTORY: ${{ github.action_path }}
+      run: pnpm --dir "$ACTION_DIRECTORY/../.." install --prod --frozen-lockfile --ignore-scripts
+
+    - name: Create release
+      id: version
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        COMPONENT: ${{ inputs.component }}
+        RELEASE_DIRECTORY: ${{ inputs.directory }}
+        DOCKER: ${{ inputs.docker }}
+        BUILD_CONTEXT: ${{ inputs.context }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+      working-directory: ${{ github.action_path }}/../..
+      run: node src/release/release.mjs

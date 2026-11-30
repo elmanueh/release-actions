@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { architectures } from '../src/platforms.mjs'
-import { inspectRelease, isMissingManifest } from '../src/docker/registry.mjs'
-import { publishImage } from '../src/docker/publish.mjs'
+import { inspectRelease, isMissingManifest, verifyPublication } from '../src/docker/registry.mjs'
+import { contextDockerfile } from '../src/release/release.mjs'
 
+const architectures = ['amd64', 'arm64']
 const digest = (character) => `sha256:${character.repeat(64)}`
 
 const release = {
@@ -27,7 +24,10 @@ const manifest = {
     {
       digest: digest('b'),
       platform: { os: 'unknown', architecture: 'unknown' },
-      annotations: { 'vnd.docker.reference.type': 'attestation-manifest' }
+      annotations: {
+        'vnd.docker.reference.type': 'attestation-manifest',
+        'vnd.docker.reference.digest': children.amd64
+      }
     }
   ]
 }
@@ -39,27 +39,14 @@ function registry({
   configRevision = release.revision,
   configVersion = release.tag.slice(1),
   configSource = release.source,
-  descriptor = manifest,
-  metadataDigest = manifest.digest,
-  failAfterCreate = false
+  configComponent,
+  descriptor = manifest
 } = {}) {
   const calls = []
 
-  let failure = false
-
   const run = (args) => {
     calls.push(args)
-    if (args[2] === 'create') {
-      exists = true
-      failure = failAfterCreate
-      writeFileSync(
-        args[args.indexOf('--metadata-file') + 1],
-        JSON.stringify({
-          'containerimage.descriptor': { digest: metadataDigest }
-        })
-      )
-      return ''
-    }
+    if (args[2] === 'create') throw new Error('Unexpected registry write')
     if (args[5] === '{{json .Image}}') {
       const arch = architectures.find((candidate) => args[3].endsWith(children[candidate]))
       return JSON.stringify({
@@ -69,14 +56,11 @@ function registry({
           Labels: {
             'org.opencontainers.image.version': configVersion,
             'org.opencontainers.image.revision': configRevision,
-            'org.opencontainers.image.source': configSource
+            'org.opencontainers.image.source': configSource,
+            'io.release-actions.component': configComponent
           }
         }
       })
-    }
-    if (failure) {
-      failure = false
-      throw new Error('dial tcp: network timeout')
     }
     if (inspectionError) throw new Error(inspectionError)
     if (!exists) throw new Error(`ERROR: ${release.image}:${release.tag}: not found`)
@@ -87,27 +71,10 @@ function registry({
   return { run, calls }
 }
 
-function publication(mock) {
-  const directory = mkdtempSync(join(tmpdir(), 'release-publication-'))
-
-  const metadataFile = join(directory, 'metadata.json')
-
-  try {
-    return publishImage(release, {
-      run: mock.run,
-      metadataFile,
-      loadDigests: () => children
-    })
-  } finally {
-    rmSync(metadataFile, { force: true })
-    rmdirSync(directory)
-  }
-}
-
 test('only explicit missing-manifest responses authorize publication', () => {
   const reference = `${release.image}:${release.tag}`
 
-  for (const message of [`ERROR: ${reference}: not found`, 'manifest unknown: manifest unknown', 'no such manifest']) {
+  for (const message of [`ERROR: ${reference}: not found`, `${reference}: not found`]) {
     assert.equal(isMissingManifest(message, reference), true)
   }
 
@@ -120,31 +87,47 @@ test('only explicit missing-manifest responses authorize publication', () => {
     'timeout',
     'not found',
     'repository does not exist or may require authorization',
-    'failed to read Docker configuration'
+    'failed to read Docker configuration',
+    'manifest unknown: manifest unknown',
+    'no such manifest',
+    'failed fetching manifest: manifest unknown',
+    `ERROR: ${release.image}@${children.amd64}: not found`,
+    `could not fetch content descriptor ${children.amd64} (application/vnd.oci.image.index.v1+json) from remote: not found`,
+    `rejecting 41943041 byte manifest for ${reference}: not found`,
+    `ERROR: ${reference}: not found\nHTTP 503`,
+    `HTTP 403\nERROR: ${reference}: not found`,
+    `ERROR: ${reference}: not found\n`,
+    'ERROR: ghcr.io/example/another:v1.2.3: not found'
   ]) {
     assert.equal(isMissingManifest(message, reference), false, message)
   }
 })
 
-for (const inspectionError of ['unauthorized', 'network timeout', 'HTTP 500', 'unexpected registry error']) {
+test('only confirmed absence of the requested tag returns the build signal', () => {
+  assert.equal(inspectRelease(release, registry().run), null)
+})
+
+for (const inspectionError of [
+  'unauthorized',
+  'network timeout',
+  'HTTP 500',
+  'unexpected registry error',
+  'manifest unknown: manifest unknown',
+  'no such manifest',
+  `could not fetch content descriptor ${children.amd64} (application/vnd.oci.image.index.v1+json) from remote: not found`,
+  `ERROR: ${release.image}:${release.tag}: not found\nHTTP 503`
+]) {
   test(`registry failure ${inspectionError} never triggers a manifest write`, () => {
     const mock = registry({ inspectionError })
 
-    assert.throws(() => publication(mock), /Cannot safely inspect/)
+    assert.throws(() => inspectRelease(release, mock.run), /Cannot safely inspect/)
     assert.ok(!mock.calls.some((args) => args[2] === 'create'))
   })
 }
 
-test('a matching existing release succeeds without artifacts or a write', () => {
+test('a matching existing release is reused without any registry write', () => {
   const mock = registry({ exists: true })
-
-  const result = publishImage(release, {
-    run: mock.run,
-    loadDigests: () => {
-      throw new Error('Artifacts must not be loaded')
-    }
-  })
-  assert.deepEqual(result, { digest: manifest.digest, state: 'Already published' })
+  assert.equal(inspectRelease(release, mock.run), manifest.digest)
   assert.ok(!mock.calls.some((args) => args[2] === 'create'))
 })
 
@@ -158,7 +141,7 @@ for (const [name, options] of [
   test(`existing release with ${name} is rejected without writing`, () => {
     const mock = registry({ exists: true, ...options })
 
-    assert.throws(() => publication(mock), /does not match|Expected Linux/)
+    assert.throws(() => inspectRelease(release, mock.run), /does not match|Expected Linux/)
     assert.ok(!mock.calls.some((args) => args[2] === 'create'))
   })
 }
@@ -172,41 +155,45 @@ test('a non-Linux runtime manifest is rejected without writing', () => {
     }
   })
 
-  assert.throws(() => publication(mock), /Unexpected non-Linux/)
+  assert.throws(() => inspectRelease(release, mock.run), /Unexpected non-Linux/)
   assert.ok(!mock.calls.some((args) => args[2] === 'create'))
 })
 
-test('publication creates both architecture references once and verifies its result', () => {
-  const mock = registry()
-
-  const result = publication(mock)
-
-  assert.deepEqual(result, { digest: manifest.digest, state: 'Published image' })
-  const writes = mock.calls.filter((args) => args[2] === 'create')
-  assert.equal(writes.length, 1)
-  for (const architecture of architectures) assert.ok(writes[0].includes(`${release.image}@${children[architecture]}`))
-  assert.equal(mock.calls.filter((args) => args[4] === '--raw').length, 2)
+test('builder output matches the verified published manifest', () => {
+  const mock = registry({ exists: true })
+  assert.equal(verifyPublication(release, manifest.digest, mock.run), manifest.digest)
 })
 
-test('publication rejects source images with the wrong commit before writing', () => {
-  const mock = registry({ configRevision: 'another-commit' })
-
-  assert.throws(() => publication(mock), /does not match/)
-  assert.ok(!mock.calls.some((args) => args[2] === 'create'))
+test('verification rejects a different or missing manifest', () => {
+  assert.throws(
+    () => verifyPublication(release, digest('c'), registry({ exists: true }).run),
+    /Published digest does not match/
+  )
+  assert.throws(() => verifyPublication(release, manifest.digest, registry().run), /Published digest does not match/)
+  assert.throws(() => verifyPublication(release, '', registry({ exists: true }).run), /Invalid image digest/)
 })
 
-test('publication rejects a final digest different from the created manifest', () => {
-  const mock = registry({ metadataDigest: digest('c') })
-
-  assert.throws(() => publication(mock), /Published digest does not match/)
+test('verification rejects incompatible runtime images even if the digest matches', () => {
+  assert.throws(
+    () => verifyPublication(release, manifest.digest, registry({ exists: true, configRevision: 'other' }).run),
+    /does not match/
+  )
 })
 
-test('a retry recovers a manifest written before verification failed', () => {
-  const mock = registry({ failAfterCreate: true })
-
-  assert.throws(() => publication(mock), /Cannot safely inspect/)
-  assert.deepEqual(publication(mock), { digest: manifest.digest, state: 'Already published' })
-  assert.equal(mock.calls.filter((args) => args[2] === 'create').length, 1)
+test('Dockerfile path is translated to the remote Git context', () => {
+  assert.equal(contextDockerfile('.', 'Dockerfile'), 'Dockerfile')
+  assert.equal(contextDockerfile('.'), 'Dockerfile')
+  assert.equal(contextDockerfile('api', ''), 'Dockerfile')
+  assert.equal(contextDockerfile('services/api'), 'Dockerfile')
+  assert.equal(contextDockerfile('services', 'services/api/Custom.Dockerfile'), 'api/Custom.Dockerfile')
+  assert.equal(contextDockerfile('api', 'api/Dockerfile'), 'Dockerfile')
+  assert.equal(contextDockerfile('services', 'services/api/Dockerfile'), 'api/Dockerfile')
+  assert.throws(() => contextDockerfile('api', 'worker/Dockerfile'), /inside/)
+  for (const value of ['../shared', 'api/../shared', '/absolute', 'C:/app', 'api\\other', 'api\nother', 'api\rother']) {
+    assert.throws(() => contextDockerfile(value), /repository-relative/)
+    assert.throws(() => contextDockerfile('.', value), /repository-relative/)
+  }
+  assert.equal(contextDockerfile('folder with spaces'), 'Dockerfile')
 })
 
 test('malformed registry responses cannot be mistaken for absent images', () => {
@@ -221,7 +208,7 @@ test('an existing tag with a missing child is rejected and never overwritten', (
     if (args[5] === '{{json .Image}}') throw new Error('failed fetching child: manifest unknown')
     return original(args)
   }
-  assert.throws(() => publication(mock), /failed fetching child/)
+  assert.throws(() => inspectRelease(release, mock.run), /failed fetching child/)
   assert.ok(!mock.calls.some((args) => args[2] === 'create'))
 })
 
@@ -239,4 +226,31 @@ test('existing manifest is fetched once and children are inspected by digest', (
       )
     )
   }
+})
+
+test('published component must match the requested component', () => {
+  const componentRelease = { ...release, component: 'api', image: release.image + '-api' }
+  const matching = registry({ exists: true, configComponent: 'api' })
+  assert.equal(inspectRelease(componentRelease, matching.run), manifest.digest)
+  for (const configComponent of [undefined, 'worker']) {
+    const mock = registry({ exists: true, configComponent })
+    assert.throws(() => inspectRelease(componentRelease, mock.run), /does not match/)
+    assert.ok(!mock.calls.some((args) => args[2] === 'create'))
+  }
+})
+
+test('global images reject an unexpected component label', () => {
+  assert.throws(() => inspectRelease(release, registry({ exists: true, configComponent: 'api' }).run), /does not match/)
+})
+
+test('a Windows descriptor cannot masquerade as an attestation', () => {
+  const bad = { ...manifest.manifests[2], platform: { os: 'windows', architecture: 'amd64' } }
+  assert.throws(
+    () =>
+      inspectRelease(
+        release,
+        registry({ exists: true, descriptor: { ...manifest, manifests: [...manifest.manifests.slice(0, 2), bad] } }).run
+      ),
+    /Unexpected non-Linux/
+  )
 })

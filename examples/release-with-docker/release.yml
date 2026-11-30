@@ -1,0 +1,23 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Validate application
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Publish application
+    needs: ci
+
+    permissions:
+      contents: write
+      packages: write
+
+    uses: elmanueh/release-actions/.github/workflows/release.yml@v1

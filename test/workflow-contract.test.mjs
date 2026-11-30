@@ -1,146 +1,146 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { readFileSync, readdirSync } from 'node:fs'
 import { parse } from 'yaml'
 
-const read = (file) => parse(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'))
+const yaml = (path) => parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'))
+const workflowCall = (workflow) => workflow.on && Object.hasOwn(workflow.on, 'workflow_call')
+const workflowFiles = (directory) =>
+  readdirSync(new URL('../' + directory + '/', import.meta.url)).filter((name) => /\.ya?ml$/.test(name))
+const release = yaml('.github/workflows/release.yml')
+const contract = release.on.workflow_call
+const needs = (job) => [job.needs ?? []].flat()
 
-test('root action exposes named operations with automatic native architecture detection', () => {
-  const action = read('action.yml')
-  const steps = action.runs.steps
-  const builds = steps.filter((step) => step.uses === 'docker/build-push-action@v7')
+test('release.yml is the only public reusable workflow and preserves its input and output contract', () => {
+  const publicNames = workflowFiles('.github/workflows').filter((name) =>
+    workflowCall(yaml('.github/workflows/' + name))
+  )
+  assert.deepEqual(publicNames, ['release.yml'])
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(contract.inputs).map(([name, spec]) => [
+        name,
+        { type: spec.type, default: spec.default, required: spec.required ?? false }
+      ])
+    ),
+    {
+      docker: { type: 'boolean', default: true, required: false },
+      component: { type: 'string', default: '', required: false },
+      directory: { type: 'string', default: '.', required: false },
+      context: { type: 'string', default: '', required: false },
+      dockerfile: { type: 'string', default: '', required: false }
+    }
+  )
+  assert.deepEqual(Object.keys(contract.outputs).sort(), ['image-name', 'manifest-digest', 'tag'])
+  for (const output of Object.values(contract.outputs)) assert.ok(output.value)
+})
 
-  assert.equal(action.runs.using, 'composite')
-  assert.deepEqual(Object.keys(action.inputs).sort(), ['context', 'dockerfile', 'operation', 'token'])
-  assert.equal(action.inputs.operation.required, true)
-  assert.equal(action.inputs.token.default, '${{ github.token }}')
+test('Git-only callers do not need permissions beyond contents write', () => {
+  const grants = [release.permissions, ...Object.values(release.jobs).map((job) => job.permissions)]
+  for (const grant of grants) {
+    if (grant === undefined) continue
+    assert.equal(typeof grant, 'object')
+    for (const [scope, access] of Object.entries(grant)) {
+      assert.ok(scope === 'contents' || access === 'none', 'Unexpected permission: ' + scope)
+    }
+  }
+  assert.ok(grants.some((grant) => grant?.contents === 'write'))
+})
 
-  for (const name of ['version', 'tag', 'image-name', 'digest', 'published']) assert.ok(action.outputs[name])
-
-  assert.ok(!steps.some((step) => step.uses?.includes('setup-qemu')))
-
-  assert.equal(builds.length, 1)
-  assert.equal(builds[0].with.platforms, '${{ steps.validate.outputs.platform }}')
-  assert.match(builds[0].if, /build-image/)
-  assert.match(builds[0].if, /should-build/)
-  assert.ok(steps.some((step) => step.uses === 'actions/upload-artifact@v7' && step.with.name === 'release-context'))
-  assert.ok(steps.some((step) => step.uses === 'actions/download-artifact@v8' && step.with.name === 'release-context'))
+test('Docker publication retains native Linux AMD64 and ARM64 and exact version tags', () => {
+  const entry = Object.entries(release.jobs).find(([, job]) => job.uses?.startsWith('docker/github-builder/'))
+  assert.ok(entry, 'Expected the configured Docker builder')
+  const [builderId, builder] = entry
+  assert.deepEqual(builder.with.platforms.split(',').sort(), ['linux/amd64', 'linux/arm64'])
+  assert.match(builder.with.runner, /linux\/arm64=ubuntu-.*-arm/)
+  assert.equal(builder.with.push, true)
+  assert.match(builder.with['meta-flavor'], /latest=false/)
+  assert.match(builder.with['meta-tags'], /^type=raw,value=/)
+  assert.match(builder.if, /manifest-digest\s*==\s*''/)
+  assert.match(builder.uses, /@[a-f0-9]{40}$/)
+  const preflight = needs(builder)
+    .map((id) => release.jobs[id])
+    .find((job) => job?.outputs?.['manifest-digest'])
+  assert.ok(preflight, 'Docker build must depend on a registry preflight')
+  assert.match(preflight.if, /inputs\.docker/)
+  assert.match(preflight.if, /outputs\.tag\s*!=\s*''/)
+  const verification = Object.values(release.jobs).find(
+    (job) => needs(job).includes(builderId) && job.outputs?.['manifest-digest']
+  )
+  assert.ok(verification, 'The published image must be verified after the build')
   assert.ok(
-    steps.some((step) => step.uses === 'actions/download-artifact@v8' && step.with.pattern === 'image-digest-*')
+    verification.steps.some((step) =>
+      Object.values(step.env ?? {}).some(
+        (value) => typeof value === 'string' && value.includes('needs.' + builderId + '.outputs.digest')
+      )
+    ),
+    'Verification must receive the digest produced by the builder'
   )
 })
 
-test('complete example uses a native runner matrix without passing version or state outputs', () => {
-  const workflow = read('examples/release-with-docker.yml')
-  const { release, build, publish } = workflow.jobs
-
-  assert.equal(workflow.concurrency['cancel-in-progress'], false)
-
-  assert.deepEqual(build.strategy.matrix.runner, ['ubuntu-24.04', 'ubuntu-24.04-arm'])
-  assert.equal(build.strategy['fail-fast'], false)
-  assert.equal(build['runs-on'], '${{ matrix.runner }}')
-  assert.equal(build.needs, 'release')
-  assert.equal(publish.needs, 'build')
-  assert.ok(!release.outputs && !build.if)
-  assert.equal(release.steps[0].with['fetch-depth'], 0)
-
-  for (const [job, operation] of [
-    [release, 'create-release'],
-    [build, 'build-image'],
-    [publish, 'publish-image']
-  ]) {
-    const step = job.steps.find((step) => step.uses === 'elmanueh/release-actions@v1')
-
-    assert.equal(step.with.operation, operation)
-
-    for (const key of Object.keys(step.with)) assert.ok(['operation', 'context', 'dockerfile', 'token'].includes(key))
-  }
-})
-
-test('CI validates pushes and pull requests and can be reused without publishing', () => {
-  const workflow = read('.github/workflows/ci.yml')
-
-  assert.ok(Object.hasOwn(workflow.on, 'pull_request'))
-  assert.ok(Object.hasOwn(workflow.on, 'workflow_call'))
-  assert.deepEqual(workflow.on.push.branches, ['**'])
-  assert.deepEqual(Object.keys(workflow.jobs), ['release-tools'])
-  assert.deepEqual(workflow.permissions, { contents: 'read' })
-})
-
-test('client reusable release retains its inputs, outputs and Docker workflow', () => {
-  const workflow = read('.github/workflows/release-application.yml')
-  const contract = workflow.on.workflow_call
-
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_call'])
-  for (const name of ['context', 'dockerfile']) assert.equal(contract.inputs[name].type, 'string')
-  for (const name of ['version', 'tag', 'image-name', 'digest', 'published']) assert.ok(contract.outputs[name])
-  assert.equal(workflow.jobs.release.steps[1].uses, 'elmanueh/release-actions@v1')
-  assert.equal(workflow.jobs.release.steps[1].with.operation, 'create-release')
-  assert.equal(workflow.jobs.build.needs, 'release')
-  assert.deepEqual(workflow.jobs.build.strategy.matrix.runner, ['ubuntu-24.04', 'ubuntu-24.04-arm'])
-  assert.equal(workflow.jobs.build.steps[1].with.context, '${{ inputs.context }}')
-  assert.equal(workflow.jobs.build.steps[1].with.dockerfile, '${{ inputs.dockerfile }}')
-  assert.equal(workflow.jobs.publish.needs, 'build')
-  assert.equal(workflow.jobs.publish.steps[0].with.operation, 'publish-image')
-})
-
-test('Docker preflight belongs to builds and publication accepts an existing image without build records', () => {
-  const steps = read('action.yml').runs.steps
-
-  const check = steps.find((step) => step.id === 'check')
-  const publish = steps.find((step) => step.id === 'publish')
-  const download = steps.find((step) => step.with?.pattern === 'image-digest-*')
-
-  assert.equal(
-    check.if.trim(),
-    "${{ inputs.operation == 'build-image' && steps.context.outputs.has-release == 'true' }}"
+test('the tool publishes itself only after CI on a manual main run', () => {
+  const workflows = workflowFiles('.github/workflows').map((file) => yaml('.github/workflows/' + file))
+  const caller = workflows.find((workflow) =>
+    Object.values(workflow.jobs).some((job) => job.uses === './.github/workflows/release.yml')
   )
-  assert.equal(publish.if, "${{ inputs.operation == 'publish-image' && steps.context.outputs.has-release == 'true' }}")
-  assert.equal(download.if, "${{ inputs.operation == 'publish-image' && steps.context.outputs.has-release == 'true' }}")
+  assert.ok(caller)
+  assert.ok(Object.hasOwn(caller.on, 'workflow_dispatch'))
+  const [publicationId, publication] = Object.entries(caller.jobs).find(
+    ([, job]) => job.uses === './.github/workflows/release.yml'
+  )
+  assert.equal(publication.with?.docker, false)
+  assert.match(publication.if, /workflow_dispatch/)
+  assert.match(publication.if, /refs\/heads\/main/)
+  assert.ok(
+    needs(publication).some((id) => caller.jobs[id]?.steps?.length),
+    'Publication must depend on CI'
+  )
+  assert.ok(
+    Object.values(caller.jobs).some(
+      (job) =>
+        needs(job).includes(publicationId) &&
+        job.permissions?.contents === 'write' &&
+        /outputs\.tag\s*!=\s*''/.test(job.if ?? '')
+    ),
+    'A generated release must gate the major alias update'
+  )
 })
 
-test('create-release never runs Docker commands or Docker actions', () => {
-  const steps = read('action.yml').runs.steps
-  const dockerSteps = steps.filter((step) => step.uses?.startsWith('docker/') || step.run?.includes('/src/docker/'))
-  const releasePermissions = read('examples/release-with-docker.yml').jobs.release.permissions
-
-  for (const step of dockerSteps) {
-    assert.ok(step.if, step.name)
-    assert.ok(!step.if.includes("operation == 'create-release'"), step.name)
-    assert.ok(
-      step.if.includes("operation != 'create-release'") ||
-        step.if.includes("operation == 'build-image'") ||
-        step.if.includes("operation == 'publish-image'"),
-      step.name
+test('consumer examples use the public contract and gate publication on read-only CI', () => {
+  const examples = readdirSync(new URL('../examples/', import.meta.url), { withFileTypes: true }).filter((entry) =>
+    entry.isDirectory()
+  )
+  const modes = new Set()
+  for (const { name } of examples) {
+    const prefix = 'examples/' + name + '/'
+    const workflows = workflowFiles('examples/' + name).map((file) => [file, yaml(prefix + file)])
+    const callers = workflows.flatMap(([, workflow]) =>
+      Object.values(workflow.jobs)
+        .filter((job) => /release-actions\/\.github\/workflows\/release\.yml@v1$/.test(job.uses ?? ''))
+        .map((job) => ({ workflow, job }))
     )
+    assert.ok(callers.length, name + ' must demonstrate the public release workflow')
+    for (const { workflow, job } of callers) {
+      assert.deepEqual(typeof workflow.on === 'string' ? [workflow.on] : Object.keys(workflow.on), [
+        'workflow_dispatch'
+      ])
+      const inputs = job.with ?? {}
+      for (const input of Object.keys(inputs)) assert.ok(Object.hasOwn(contract.inputs, input), input)
+      assert.equal((job.permissions ?? workflow.permissions)?.contents, 'write')
+      const docker = inputs.docker ?? contract.inputs.docker.default
+      modes.add(docker ? (inputs.component ? 'components' : 'docker') : 'git')
+      if (docker) assert.equal((job.permissions ?? workflow.permissions)?.packages, 'write')
+      else assert.notEqual((job.permissions ?? workflow.permissions)?.packages, 'write')
+      const prerequisites = needs(job).map((id) => workflow.jobs[id])
+      const validation = prerequisites.find((prerequisite) => prerequisite?.uses?.startsWith('./.github/workflows/'))
+      assert.ok(validation, 'Publication must depend on CI')
+      const filename = validation.uses.split('/').at(-1)
+      const ci = workflows.find(([file]) => file === filename)?.[1]
+      assert.ok(ci && workflowCall(ci), 'CI must be reusable')
+      assert.equal(ci.permissions?.contents, 'read')
+      assert.ok(!Object.keys(ci.on.workflow_call?.inputs ?? {}).length, 'CI must not depend on release inputs')
+      assert.match([job.if, validation.if].join(' '), /refs\/heads\/main/)
+    }
   }
-  assert.deepEqual(releasePermissions, { contents: 'write' })
-})
-
-test('release-only example requires neither Docker jobs nor package permissions', () => {
-  const workflow = read('examples/release-only.yml')
-  const job = workflow.jobs.release
-
-  assert.deepEqual(Object.keys(workflow.jobs), ['release'])
-  assert.deepEqual(job.permissions, { contents: 'write' })
-  assert.equal(job.steps[0].with['fetch-depth'], 0)
-  assert.equal(job.steps[1].with.operation, 'create-release')
-})
-
-test('action publication waits for validation and runs only on manual main dispatches', () => {
-  const workflow = read('.github/workflows/release.yml')
-  const publish = workflow.jobs.publish
-  const release = publish.steps.find((step) => step.id === 'release')
-  const alias = publish.steps.find((step) => step.env?.RELEASE_TAG)
-
-  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
-  assert.equal(workflow.jobs.ci.uses, './.github/workflows/ci.yml')
-  assert.equal(workflow.jobs.ci.if, "${{ github.ref == 'refs/heads/main' }}")
-  assert.equal(publish.needs, 'ci')
-  assert.deepEqual(publish.permissions, { contents: 'write' })
-  assert.equal(workflow.concurrency['cancel-in-progress'], false)
-  assert.equal(publish.steps[0].with['fetch-depth'], 0)
-  assert.equal(release.uses, './')
-  assert.equal(release.with.operation, 'create-release')
-  assert.equal(alias.if, "${{ steps.release.outputs.tag != '' }}")
+  assert.deepEqual([...modes].sort(), ['components', 'docker', 'git'])
 })

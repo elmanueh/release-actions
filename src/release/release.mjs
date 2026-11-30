@@ -1,70 +1,133 @@
 import { execFileSync } from 'node:child_process'
-import { pathToFileURL } from 'node:url'
-import { generateNotes } from '@semantic-release/release-notes-generator'
-import { isolatedRelease } from './isolated-release.mjs'
-import { ensureGithubRelease } from './github-release.mjs'
-import { parserOpts } from './release-config.mjs'
-import { output } from '../action-outputs.mjs'
+import { appendFileSync, mkdtempSync, writeFileSync, rmSync, rmdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, posix } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import semanticRelease from 'semantic-release'
+import { githubPlugin } from './release-config.mjs'
+import { validateDirectory } from './directory-release.mjs'
+
+// Builder uses a remote Git context; its Dockerfile is relative to that context.
+function repositoryPath(value) {
+  if (
+    !value ||
+    /[\\\x00-\x1f\x7f]/.test(value) ||
+    posix.isAbsolute(value) ||
+    /^[A-Za-z]:/.test(value) ||
+    value.split('/').includes('..')
+  ) {
+    throw new Error('Docker paths must be repository-relative and single-line.')
+  }
+  return posix.normalize(value).replace(/\/$/, '')
+}
+
+export function contextDockerfile(context, file = '') {
+  context = repositoryPath(context)
+  file = repositoryPath(file || posix.join(context, 'Dockerfile'))
+  const relative = posix.relative(context, file)
+  if (!relative || relative === '..' || relative.startsWith('../')) {
+    throw new Error('Dockerfile must be inside the Docker build context.')
+  }
+  return relative
+}
+
+export function validateDockerPaths(cwd, context, file = '') {
+  const dockerfile = contextDockerfile(context, file)
+  context = repositoryPath(context)
+  // Check the committed tree, not untracked files or symlinks on the runner.
+  const entry = (path) =>
+    execFileSync('git', ['ls-tree', '-z', 'HEAD', '--', ':(literal)' + path], { cwd, encoding: 'utf8' })
+  if (context !== '.' && !entry(context).startsWith('040000 tree ')) {
+    throw new Error('Docker build context does not exist in the release commit: ' + context)
+  }
+  const fullPath = posix.join(context, dockerfile)
+  if (!/^100(?:644|755) blob /.test(entry(fullPath))) {
+    throw new Error('Dockerfile must be a regular file in the release commit: ' + fullPath)
+  }
+  return { context, dockerfile }
+}
+
+export async function isolatedRelease({
+  gitDirectory,
+  worktree,
+  env,
+  repositoryUrl,
+  component = '',
+  directory = '.',
+  run = semanticRelease
+}) {
+  validateDirectory(directory)
+  const temporary = mkdtempSync(join(tmpdir(), 'central-semantic-release-'))
+  const configFile = join(temporary, '.releaserc.json')
+  const gitFile = join(temporary, '.git')
+  try {
+    writeFileSync(configFile, '{}')
+    writeFileSync(gitFile, 'gitdir: ' + gitDirectory + '\n')
+    return await run(
+      {
+        tagFormat: (component ? component + '/' : '') + 'v${version}',
+        plugins: [
+          [fileURLToPath(new URL('./directory-release.mjs', import.meta.url)), { directory, worktree }],
+          githubPlugin
+        ],
+        branches: ['main'],
+        repositoryUrl,
+        dryRun: false
+      },
+      { cwd: temporary, env: { ...env, GIT_DIR: gitDirectory, GIT_WORK_TREE: worktree } }
+    )
+  } finally {
+    rmSync(configFile, { force: true })
+    rmSync(gitFile, { force: true })
+    rmdirSync(temporary)
+  }
+}
 
 export async function createRelease({
   run = isolatedRelease,
-  recover = ensureGithubRelease,
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  env = process.env,
+  component = env.COMPONENT || '',
+  directory = env.RELEASE_DIRECTORY ?? '.'
 } = {}) {
   const git = (args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-  const revision = process.env.GITHUB_SHA
-  const repositoryUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}.git`
+  if (component && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(component)) throw new Error('Invalid component name.')
+  if (env.GITHUB_SHA && git(['rev-parse', 'HEAD']) !== env.GITHUB_SHA)
+    throw new Error('Checkout does not match the validated SHA.')
   const result = await run({
     gitDirectory: git(['rev-parse', '--absolute-git-dir']),
     worktree: cwd,
-    env: process.env,
-    repositoryUrl
+    env,
+    repositoryUrl: env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '.git',
+    component,
+    directory
   })
-  let tag = result?.nextRelease?.gitTag
-  if (!tag) {
-    const candidates = git(['tag', '--points-at', 'HEAD', '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname'])
-      .split('\n')
-      .filter((value) => /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value))
-    if (candidates.length > 1)
-      throw new Error('Multiple stable release tags point to this commit; recovery is ambiguous.')
-    tag = candidates[0]
-  }
-  if (tag && !result?.nextRelease) {
-    await recover({
-      repository: process.env.GITHUB_REPOSITORY,
-      tag,
-      revision,
-      notes: async () => {
-        const parent = git(['rev-list', '--parents', '-n', '1', tag]).split(' ')[1]
-        const previous = parent
-          ? git(['tag', '--merged', parent, '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname'])
-              .split('\n')
-              .find((value) => /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value))
-          : undefined
-        const parts = git(['log', previous ? `${previous}..${tag}` : tag, '--format=%H%x00%B%x00']).split('\0')
-        const commits = []
-        for (let index = 0; index + 1 < parts.length; index += 2) {
-          if (parts[index].trim()) commits.push({ hash: parts[index].trim(), message: parts[index + 1].trim() })
-        }
-        return generateNotes(
-          { parserOpts },
-          {
-            cwd,
-            commits,
-            lastRelease: previous ? { gitTag: previous } : {},
-            nextRelease: { gitTag: tag, version: tag.slice(1), gitHead: revision },
-            options: { repositoryUrl },
-            logger: { log() {} }
-          }
-        )
-      }
-    })
-  }
+  const tag = result?.nextRelease?.gitTag
+  if (
+    tag &&
+    !new RegExp('^' + (component ? component + '/' : '') + 'v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$').test(tag)
+  )
+    throw new Error('Expected a stable release tag.')
   return tag
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const tag = await createRelease()
-  output({ tag: tag || '', version: tag?.slice(1) || '' })
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || process.env.GITHUB_REF !== 'refs/heads/main')
+    throw new Error('Dispatch releases manually from main.')
+  if (!process.env.GITHUB_WORKSPACE) throw new Error('Missing consumer workspace.')
+  const cwd = process.env.GITHUB_WORKSPACE
+  const paths =
+    process.env.DOCKER === 'true'
+      ? validateDockerPaths(
+          cwd,
+          process.env.BUILD_CONTEXT || process.env.RELEASE_DIRECTORY || '.',
+          process.env.DOCKERFILE
+        )
+      : { context: '', dockerfile: '' }
+  const tag = (await createRelease({ cwd })) || ''
+  appendFileSync(
+    process.env.GITHUB_OUTPUT,
+    ['tag=' + tag, 'context=' + paths.context, 'dockerfile=' + paths.dockerfile, ''].join('\n')
+  )
   if (!tag) console.log('No release needed.')
 }
