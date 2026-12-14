@@ -317,3 +317,34 @@ test('net change detection skips equal trees, detects final deletion and rejects
     /git diff|bad revision|unknown revision|invalid object/i
   )
 })
+
+test('oversized release notes omit entire commits including multiline breaking notes', async () => {
+  const commits = Array.from({ length: 400 }, (_, index) => {
+    const id = String(index).padStart(4, '0')
+    return {
+      hash: (index + 1).toString(16).padStart(40, '0'),
+      message: 'fix!: subject-' + id + '\n\nBREAKING CHANGE: first-' + id + '\n' + 'é word '.repeat(60) + '\nlast-' + id
+    }
+  })
+  const head = commits[0].hash
+  const context = {
+    cwd: process.cwd(),
+    commits,
+    options: { repositoryUrl: 'https://github.com/example/app.git' },
+    lastRelease: {},
+    nextRelease: { version: '1.0.0', gitTag: 'v1.0.0', gitHead: head },
+    env: process.env,
+    logger
+  }
+  const result = await generateNotes({ directory: '.', worktree: process.cwd() }, context)
+  assert.ok(Buffer.byteLength(result, 'utf8') <= 120000)
+  assert.match(result, /subject-0000/)
+  assert.doesNotMatch(result, /subject-0399/)
+  for (let index = 0; index < commits.length; index++) {
+    const id = String(index).padStart(4, '0')
+    const included = result.includes('subject-' + id)
+    assert.equal(result.includes('first-' + id), included)
+    assert.equal(result.includes('last-' + id), included)
+  }
+  assert.ok(result.includes('https://github.com/example/app/commits/' + head))
+})

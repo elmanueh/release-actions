@@ -5,7 +5,7 @@ import { join, posix } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import semanticRelease from 'semantic-release'
 import { githubPlugin } from './release-config.mjs'
-import { validateDirectory } from './directory-release.mjs'
+import { generateNotes, validateDirectory } from './directory-release.mjs'
 
 // Builder uses a remote Git context; its Dockerfile is relative to that context.
 function repositoryPath(value) {
@@ -83,17 +83,86 @@ export async function isolatedRelease({
   }
 }
 
+// Recover only the latest stable component tag at the validated checkout.
+// Publishing a tag from an older SHA would build the wrong Docker image.
+export async function recoverRelease({ cwd, env, component, directory, request = fetch }) {
+  const git = (args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim()
+  const prefix = component ? component + '/' : ''
+  const stable = new RegExp('^' + prefix + 'v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$')
+  const tags = git(['tag', '--merged', 'HEAD', '--sort=-version:refname'])
+    .split('\n')
+    .filter((tag) => stable.test(tag))
+  const [tag, previous] = tags
+  const head = git(['rev-parse', 'HEAD'])
+  if (!tag || git(['rev-parse', tag + '^{commit}']) !== head) return undefined
+
+  const api = env.GITHUB_API_URL || 'https://api.github.com'
+  const endpoint = api + '/repos/' + env.GITHUB_REPOSITORY + '/releases'
+  const headers = {
+    Authorization: 'Bearer ' + env.GITHUB_TOKEN,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json'
+  }
+  const response = await request(endpoint + '/tags/' + encodeURIComponent(tag), { headers, redirect: 'error' })
+  if (response.status === 404) {
+    // Reconstruct the same scoped changelog from the immutable tagged tree.
+    const lastRelease = previous ? { gitTag: previous, gitHead: git(['rev-parse', previous + '^{commit}']) } : {}
+    const range = previous ? previous + '..' + head : head
+    const raw = git(['log', '-z', '--format=%H%x00%B', range])
+    const fields = raw.split('\0')
+    const commits = []
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      commits.push({ hash: fields[i], message: fields[i + 1] })
+    }
+    const version = tag.slice(prefix.length + 1)
+    const body = await generateNotes(
+      { directory, worktree: cwd },
+      {
+        cwd: fileURLToPath(new URL('../../', import.meta.url)),
+        env,
+        commits,
+        lastRelease,
+        nextRelease: { gitTag: tag, gitHead: head, version },
+        options: { repositoryUrl: env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '.git' },
+        logger: console
+      }
+    )
+    const created = await request(endpoint, {
+      method: 'POST',
+      headers,
+      redirect: 'error',
+      body: JSON.stringify({ tag_name: tag, target_commitish: head, name: tag, body, draft: false, prerelease: false })
+    })
+    if (!created.ok) throw new Error('Cannot recover GitHub release ' + tag + ': HTTP ' + created.status)
+    console.log('Recovered GitHub release: ' + tag)
+    return tag
+  }
+  if (!response.ok) throw new Error('Cannot inspect GitHub release ' + tag + ': HTTP ' + response.status)
+  const release = await response.json()
+  if (release.tag_name !== tag || release.draft || release.prerelease)
+    throw new Error('Unexpected GitHub release state for ' + tag)
+  // Reuse the existing registry verification/build workflow; it never overwrites
+  // a published image and checks the revision and both architectures.
+  return env.DOCKER === 'true' ? tag : false
+}
+
 export async function createRelease({
   run = isolatedRelease,
   cwd = process.cwd(),
   env = process.env,
   component = env.COMPONENT || '',
-  directory = env.RELEASE_DIRECTORY ?? '.'
+  directory = env.RELEASE_DIRECTORY ?? '.',
+  recover = run === isolatedRelease ? recoverRelease : undefined
 } = {}) {
   const git = (args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
   if (component && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(component)) throw new Error('Invalid component name.')
   if (env.GITHUB_SHA && git(['rev-parse', 'HEAD']) !== env.GITHUB_SHA)
     throw new Error('Checkout does not match the validated SHA.')
+  validateDirectory(directory)
+  if (recover) {
+    const recovered = await recover({ cwd, env, component, directory })
+    if (recovered !== undefined) return recovered || undefined
+  }
   const result = await run({
     gitDirectory: git(['rev-parse', '--absolute-git-dir']),
     worktree: cwd,

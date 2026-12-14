@@ -69,5 +69,53 @@ export async function analyzeCommits(options, context) {
 
 export async function generateNotes(options, context) {
   const commits = directoryCommits(context.commits, options, context.env)
-  return notes(notesOptions, { ...context, commits })
+  const scoped = { ...context, commits }
+  const body = await notes(notesOptions, scoped)
+  // Leave headroom below GitHub's 125,000-character limit, including Unicode.
+  const limit = 120000
+  if (Buffer.byteLength(body, 'utf8') <= limit) return body
+
+  const repository = new URL(context.options.repositoryUrl.replace(/\.git$/i, ''))
+  repository.username = ''
+  repository.password = ''
+  const previous = context.lastRelease.gitHead
+  const current = context.nextRelease.gitHead
+  const history = previous
+    ? repository.href + '/compare/' + previous + '...' + current
+    : repository.href + '/commits/' + current
+  const suffix = '\n\n---\n\nRelease notes shortened to fit GitHub. [Complete commit history](' + history + ').\n'
+
+  // Keep the newest commits as complete entries. Filter at the writer stage,
+  // after the official revert filter, so omitted commits cannot resurrect
+  // reverted changes. Breaking notes and their commit are removed together.
+  const render = (count) => {
+    const included = new Set(commits.slice(0, count).map(({ hash }) => hash))
+    const transform = notesOptions.writerOpts.transform
+    return notes(
+      {
+        ...notesOptions,
+        writerOpts: {
+          ...notesOptions.writerOpts,
+          transform: (commit, writerContext) =>
+            included.has(commit.hash) ? transform(commit, writerContext) : undefined
+        }
+      },
+      scoped
+    )
+  }
+
+  let low = 0
+  let high = commits.length - 1
+  let best = ''
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2)
+    const candidate = (await render(count)).trimEnd() + suffix
+    if (Buffer.byteLength(candidate, 'utf8') <= limit) {
+      best = candidate
+      low = count + 1
+    } else {
+      high = count - 1
+    }
+  }
+  return best || suffix.trimStart()
 }
